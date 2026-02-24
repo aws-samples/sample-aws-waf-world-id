@@ -170,6 +170,3 @@ cd cdk
 cdk destroy --all
 ```
 
-## License
-
-MIT
