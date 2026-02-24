@@ -1,17 +1,175 @@
-## My Project
+# World ID sample application with AWS Web Application Firewall  
 
-TODO: Fill this README out!
+This example contains a web applications that is protected from bots by integrating [World ID](https://worldcoin.org/world-id) "proof of human" verification with [AWS WAF](https://aws.amazon.com/waf/).
 
-Be sure to:
+When AWS WAF detects bot-like request rates from a single IP, Lambda@Edge intercepts the request and redirects to a challenge page. After successful biometric verification, a signed session cookie allows the user to continue browsing normally.
 
-* Change the title in this README
-* Edit your repository description on GitHub
+## Architecture
+
+![Architecture Diagram](docs/architecture.png)
+
+- **CloudFront** serves as the entry point with **AWS WAF** evaluating request rates
+- **Lambda@Edge** functions handle the verification redirect and proof validation
+- The challenge page is served from **S3** via a dedicated CloudFront behavior
+- The application runs on **ECS Fargate** behind an **Application Load Balancer**
+- Secrets are stored in **Secrets Manager**, configuration in **SSM Parameter Store**
+
+## How It Works
+
+![Sequence Diagram](docs/sequence-diagram-simple.png)
+
+1. User requests a page via CloudFront
+2. WAF tracks requests per IP — if a single IP exceeds **10 requests per minute**, WAF injects a `bot-activity: true` header
+3. Lambda@Edge (Viewer Request) detects the header and checks for a valid session cookie
+4. If no valid session, the user is redirected (302) to `/challenge?returnTo=<originalUri>`
+5. The challenge page is served from S3 — no Lambda@Edge runs on this path
+6. User completes orb-level biometric verification via the World App
+7. Lambda@Edge (Origin Request) validates the proof with the World ID API and sets a signed session cookie (5-minute expiry)
+8. The user is redirected back to the original page and subsequent requests pass through normally
+
+## Project Structure
+
+```
+aws-waf-proof-of-human/
+├── app/                          # Express.js application (ECS Fargate)
+│   ├── src/
+│   │   ├── server.js             # SSR server with pagination
+│   │   └── products.js           # Sample product catalog
+│   └── Dockerfile
+├── cdk/                          # AWS CDK infrastructure (TypeScript)
+│   ├── bin/app.ts                # CDK app — WAF stack + Application stack
+│   ├── lib/
+│   │   ├── waf-stack.ts          # WAF WebACL, Secrets Manager, SSM Parameters (us-east-1)
+│   │   └── pc-parts-catalog-stack.ts  # VPC, ECS, CloudFront, Lambda@Edge, S3
+│   ├── lambda/
+│   │   ├── config.example.json   # Template for deployment config
+│   │   ├── edge/                 # Viewer Request — session check + redirect
+│   │   └── verify-edge/          # Origin Request — proof verification
+│   ├── static/
+│   │   └── challenge.html        # Challenge page template (deployed to S3)
+│   └── docs/                     # Architecture and sequence diagrams
+└── CLAUDE.md
+```
+
+### Cross-Region Deployment
+
+The CDK app deploys two stacks (plus an auto-generated edge Lambda stack):
+
+- **PcPartsCatalogWafStack** — WAF WebACL, Secrets Manager secret, SSM Parameters, and CloudWatch Logs, always deployed to `us-east-1` (required for CloudFront WAF)
+- **PcPartsCatalogStack** — VPC, ECS, ALB, CloudFront, Lambda@Edge, S3 challenge bucket, deployed to the user's default region
+
+CDK handles the cross-region ARN plumbing automatically via `crossRegionReferences`.
+
+## Prerequisites
+
+- AWS CLI configured with credentials
+- Node.js 20+
+- Docker
+- AWS CDK CLI (`npm install -g aws-cdk`)
+
+## World ID Setup
+
+This project uses [World ID](https://worldcoin.org/world-id) for orb-level biometric verification — proving a user is a unique human without revealing their identity.
+
+1. Go to the [World ID Developer Portal](https://developer.worldcoin.org) and sign in
+2. Create a new app (or use an existing one)
+3. Under **Actions**, create an action with the identifier `suspiciousrequest` (or your preferred name)
+   - Set the **Max verifications per person** as needed (0 for unlimited)
+   - Set the **Verification level** to **Orb** (biometric)
+4. Copy your **App ID** (starts with `app_`)
+
+To test the verification flow, you'll need the [World App](https://worldcoin.org/download) installed on your phone with an orb-verified account.
+
+## Configuration
+
+1. Copy the example config:
+   ```bash
+   cp cdk/lambda/config.example.json cdk/lambda/config.json
+   ```
+
+2. Edit `cdk/lambda/config.json` with your World ID credentials:
+   ```json
+   {
+     "worldid_app_id": "app_YOUR_WORLD_ID_APP_ID",
+     "worldid_action": "suspiciousrequest"
+   }
+   ```
+
+   - **worldid_app_id** — your App ID from the Developer Portal
+   - **worldid_action** — must match the action identifier you created (default: `suspiciousrequest`)
+
+CDK reads `config.json` at synthesis time to populate SSM Parameter Store. The session secret for cookie signing is auto-generated by Secrets Manager on first deployment — you do not need to provide one.
+
+> **Note:** `config.json` is gitignored. It is only used during CDK synthesis to populate SSM parameters — it is **not** bundled into Lambda deployment packages. At runtime, Lambda@Edge functions fetch secrets from Secrets Manager and configuration from SSM Parameter Store.
+
+## Deploy
+
+```bash
+cd cdk
+npm install
+npm run build
+cdk deploy --all
+```
+
+### Outputs
+
+- **CloudFrontDomainName** — the CloudFront distribution URL
+- **LoadBalancerDNS** — the ALB DNS name (direct access bypasses WAF and Lambda@Edge)
+
+## Testing
+
+1. Visit the CloudFront URL — the catalog loads normally
+2. Rapidly refresh the page to exceed 10 requests within a minute from your IP
+3. You are redirected to the challenge page at `/challenge`
+4. Complete verification with the World App (orb-level biometric scan)
+5. The catalog loads and a 5-minute session cookie is set
+6. Subsequent requests pass through without challenge until the cookie expires
+
+## WAF Rules
+
+| Rule | Priority | Action | Purpose |
+|------|----------|--------|---------|
+| RateLimitRule | 0 | Count + inject header | Flag IPs exceeding 10 req/min |
+
+The rate-based rule uses a `count` action with custom header injection rather than `block`, allowing Lambda@Edge to handle the challenge flow. 10 requests per minute is the [lowest threshold AWS WAF supports](https://aws.amazon.com/about-aws/whats-new/2024/08/aws-waf-rate-based-rules-lower-rate-limits/).
 
 ## Security
 
-See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
+- **No secrets in Lambda packages** — session secret is stored in Secrets Manager, fetched at runtime
+- **Configuration in SSM Parameter Store** — World ID app_id and action are not hardcoded
+- Session cookies are signed with HMAC-SHA256 using timing-safe comparison (`crypto.timingSafeEqual`)
+- Challenge page uses `returnTo` parameter with open-redirect protection (only relative paths accepted)
+- World ID config values are injected into the challenge HTML via `JSON.stringify` escaping
+- Session cookies are `HttpOnly; Secure; SameSite=Lax` with 5-minute expiry
+- World ID proof validation is performed server-side in Lambda@Edge
+- S3 challenge bucket is private with CloudFront Origin Access Control (OAC)
+- Lambda@Edge fails closed if Secrets Manager is unreachable (redirects to challenge)
+- Security headers: CSP, X-Frame-Options, X-Content-Type-Options, HSTS, Referrer-Policy
+- Error responses do not leak internal details to clients
+- Open-redirect protection on verify endpoint `originalUri` (only relative paths accepted)
+- **Session cookie sharing** — session cookies are not bound to a client IP, so a verified cookie could be shared across multiple hosts. This is by design: the challenge only establishes that the user is a real human, not how or from where they access the application. If session re-use is a concern for your threat model, consider enabling [AWS WAF Bot Control — Targeted](https://docs.aws.amazon.com/waf/latest/developerguide/waf-bot-control.html).
+
+## AWS Resources
+
+| Resource | Details |
+|----------|---------|
+| VPC | 2 AZs, public + private subnets, 1 NAT Gateway |
+| ECS Fargate | 256 CPU / 512 MB, auto-scaling 1-4 tasks |
+| ALB | Public, health check on `/health` |
+| WAF WebACL | CloudFront scope, rate-based rule, logging to CloudWatch |
+| Secrets Manager | Auto-generated session secret for cookie signing (us-east-1) |
+| SSM Parameter Store | World ID app_id and action (us-east-1) |
+| S3 | Challenge page bucket (private, OAC access) |
+| CloudFront | HTTPS redirect, 3 behaviors (default, /worldid-verify, /challenge) |
+| Lambda@Edge | Viewer Request (redirect) + Origin Request (verify) |
+
+## Cleanup
+
+```bash
+cd cdk
+cdk destroy --all
+```
 
 ## License
 
-This library is licensed under the MIT-0 License. See the LICENSE file.
-
+MIT

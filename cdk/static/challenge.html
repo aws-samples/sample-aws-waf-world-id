@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Human Verification Required</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .container {
+      background: white;
+      border-radius: 16px;
+      padding: 40px;
+      max-width: 450px;
+      width: 100%;
+      box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25);
+      text-align: center;
+    }
+    .icon {
+      width: 80px;
+      height: 80px;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0 auto 24px;
+    }
+    .icon svg { width: 40px; height: 40px; fill: white; }
+    h1 { color: #1a202c; font-size: 24px; margin-bottom: 12px; }
+    p { color: #718096; line-height: 1.6; margin-bottom: 24px; }
+    .verify-btn {
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: white;
+      border: none;
+      padding: 14px 32px;
+      font-size: 16px;
+      font-weight: 600;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: transform 0.2s, box-shadow 0.2s;
+    }
+    .verify-btn:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 10px 20px rgba(102, 126, 234, 0.3);
+    }
+    .verify-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+      transform: none;
+    }
+    .status { margin-top: 20px; padding: 12px; border-radius: 8px; display: none; }
+    .status.error { background: #fed7d7; color: #c53030; display: block; }
+    .status.success { background: #c6f6d5; color: #276749; display: block; }
+    .powered-by { margin-top: 24px; font-size: 12px; color: #a0aec0; }
+    .powered-by a { color: #667eea; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="icon">
+      <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
+    </div>
+    <h1>Human Verification Required</h1>
+    <p>Suspicious activity was detected. Please verify you're human using World ID to continue.</p>
+    <button class="verify-btn" id="verifyBtn">Verify with World ID</button>
+    <div class="status" id="status"></div>
+    <div class="powered-by">Powered by <a href="https://worldcoin.org/world-id" target="_blank">World ID</a></div>
+  </div>
+
+  <script src="https://unpkg.com/@worldcoin/idkit-standalone@2.2.5/build/index.global.js"
+          integrity="sha384-lqZJ3mw5PmSVAQ8xFn3stwDltAFzYaZ650/Cm+3km3hLBTvvnrMzwKNpx0NzGtoR"
+          crossorigin="anonymous"></script>
+  <script>
+    (function() {
+      var APP_ID = {{APP_ID_JSON}};
+      var ACTION = {{ACTION_JSON}};
+
+      var params = new URLSearchParams(window.location.search);
+      var ORIGINAL_URI = params.get('returnTo') || '/';
+
+      // Prevent open redirect — only allow relative paths
+      if (!ORIGINAL_URI.startsWith('/') || ORIGINAL_URI.startsWith('//')) {
+        ORIGINAL_URI = '/';
+      }
+
+      var statusEl = document.getElementById('status');
+      var btn = document.getElementById('verifyBtn');
+
+      function showStatus(message, isError) {
+        statusEl.textContent = message;
+        statusEl.className = 'status ' + (isError ? 'error' : 'success');
+      }
+
+      btn.addEventListener('click', async function() {
+        btn.disabled = true;
+        btn.textContent = 'Verifying...';
+        statusEl.className = 'status';
+
+        try {
+          window.IDKit.init({
+            app_id: APP_ID,
+            action: ACTION,
+            verification_level: "orb",
+            handleVerify: async function(proof) {
+              var res = await fetch('/worldid-verify', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ proof: proof, originalUri: ORIGINAL_URI }),
+                credentials: 'include'
+              });
+
+              if (!res.ok) {
+                var error = await res.json().catch(function() { return { error: 'Verification failed' }; });
+                throw new Error(error.error || 'Verification failed');
+              }
+
+              return res.json();
+            },
+            onSuccess: function() {
+              showStatus('Verification successful! Redirecting...', false);
+              setTimeout(function() {
+                window.location.href = ORIGINAL_URI;
+              }, 1000);
+            },
+            onError: function(error) {
+              showStatus('Verification failed: ' + (error && error.message ? error.message : 'Unknown error'), true);
+              btn.disabled = false;
+              btn.textContent = 'Verify with World ID';
+            }
+          });
+
+          window.IDKit.open();
+        } catch (error) {
+          showStatus('Error: ' + error.message, true);
+          btn.disabled = false;
+          btn.textContent = 'Verify with World ID';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
